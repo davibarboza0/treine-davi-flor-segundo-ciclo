@@ -1,0 +1,77 @@
+from django.core.validators import MinValueValidator
+from django.db import models
+from django.db.models.functions import Lower
+
+
+class Categoria(models.Model):
+    nome = models.CharField(max_length=80, unique=True)
+    slug = models.SlugField(max_length=90, unique=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["nome"]
+
+    def __str__(self):
+        return self.nome
+
+
+class Produto(models.Model):
+    categoria = models.ForeignKey(
+        Categoria,
+        on_delete=models.PROTECT,
+        related_name="produtos",
+    )
+    nome = models.CharField(max_length=150)
+    descricao = models.TextField(blank=True, default="")
+    preco = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        validators=[MinValueValidator(0.01)],
+    )
+    imagem = models.ImageField(upload_to="produtos/", blank=True, null=True)
+    imagem_url = models.URLField(blank=True, default="")
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return self.nome
+
+
+class VariacaoProduto(models.Model):
+    produto = models.ForeignKey(
+        Produto,
+        on_delete=models.PROTECT,
+        related_name="variacoes",
+    )
+    tamanho = models.CharField(max_length=30)
+    cor = models.CharField(max_length=50)
+    estoque = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["produto", "tamanho", "cor"]
+        verbose_name = "Variação de produto"
+        verbose_name_plural = "Variações de produto"
+        constraints = [
+            models.UniqueConstraint(
+                Lower("tamanho"),
+                Lower("cor"),
+                "produto",
+                name="unique_variacao_por_produto_ci",
+            )
+        ]
+
+    def save(self, *args, **kwargs):
+        if isinstance(self.tamanho, str):
+            self.tamanho = self.tamanho.strip()
+        if isinstance(self.cor, str):
+            self.cor = self.cor.strip()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.produto.nome} - {self.tamanho} / {self.cor} (estoque: {self.estoque})"
