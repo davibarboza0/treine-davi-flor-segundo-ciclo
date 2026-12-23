@@ -1,4 +1,4 @@
-# new_style_api — Auth & Recuperação de Senha
+# API segundo ciclo 
 
 ## Atores
 - Cliente
