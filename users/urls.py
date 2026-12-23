@@ -24,6 +24,7 @@ def cliente_api_root(request, format=None):
             "me": reverse("auth-me", request=request, format=format),
             "forgot_password": reverse("forgot-password", request=request, format=format),
             "reset_password": reverse("reset-password", request=request, format=format),
+            "carrinho": reverse("carrinho-detail", request=request, format=format),
         }
     )
 

@@ -1,6 +1,14 @@
 from decimal import Decimal
+
 from rest_framework import serializers
-from .models import Categoria, Produto, VariacaoProduto
+
+from .models import (
+    Carrinho,
+    Categoria,
+    ItemCarrinho,
+    Produto,
+    VariacaoProduto,
+)
 
 
 class CategoriaSerializer(serializers.ModelSerializer):
@@ -121,3 +129,181 @@ class VariacaoProdutoSerializer(serializers.ModelSerializer):
                 )
 
         return attrs
+
+
+class ActiveVariacaoChoiceField(serializers.PrimaryKeyRelatedField):
+    def get_choices(self, cutoff=None):
+        queryset = self.get_queryset()
+        if queryset is None:
+            return {}
+        queryset = queryset.filter(produto__is_active=True, estoque__gt=0)
+        if cutoff is not None:
+            queryset = queryset[:cutoff]
+        return {
+            self.to_representation(item): self.display_value(item)
+            for item in queryset
+        }
+
+    def to_internal_value(self, data):
+        if isinstance(data, bool):
+            self.fail("incorrect_type", data_type=type(data).__name__)
+        return super().to_internal_value(data)
+
+
+class _QuantidadeField(serializers.IntegerField):
+    def __init__(self, **kwargs):
+        kwargs.setdefault("min_value", 1)
+        kwargs.setdefault(
+            "error_messages",
+            {
+                "invalid": "A quantidade deve ser um número inteiro válido.",
+                "min_value": "A quantidade mínima é 1.",
+                "null": "A quantidade é obrigatória.",
+                "required": "A quantidade é obrigatória.",
+            },
+        )
+        super().__init__(**kwargs)
+
+    def to_internal_value(self, data):
+        if (
+            isinstance(data, (bool, float, Decimal))
+            or (isinstance(data, str) and ("." in data or "," in data))
+        ):
+            raise serializers.ValidationError(
+                "A quantidade deve ser um número inteiro (sem casas decimais)."
+            )
+        return super().to_internal_value(data)
+
+
+class ItemCarrinhoCreateSerializer(serializers.Serializer):
+    variacao_id = ActiveVariacaoChoiceField(
+        source="variacao",
+        queryset=VariacaoProduto.objects.select_related("produto"),
+        error_messages={
+            "does_not_exist": "Variação não encontrada.",
+            "incorrect_type": "Informe um ID de variação válido.",
+            "null": "A variação é obrigatória.",
+            "required": "A variação é obrigatória.",
+        },
+    )
+    quantidade = _QuantidadeField(default=1, initial=1)
+
+
+class ItemCarrinhoUpdateSerializer(serializers.Serializer):
+    quantidade = _QuantidadeField(required=True)
+
+
+class ItemCarrinhoSerializer(serializers.ModelSerializer):
+    url = serializers.HyperlinkedIdentityField(view_name="carrinho-item-detail")
+    variacao_id = serializers.IntegerField(source="variacao.id", read_only=True)
+    produto_id = serializers.IntegerField(source="variacao.produto.id", read_only=True)
+    produto_url = serializers.HyperlinkedRelatedField(
+        source="variacao.produto",
+        view_name="produto-detail",
+        read_only=True,
+    )
+    produto_nome = serializers.CharField(source="variacao.produto.nome", read_only=True)
+    produto_is_active = serializers.BooleanField(
+        source="variacao.produto.is_active", read_only=True
+    )
+    tamanho = serializers.CharField(source="variacao.tamanho", read_only=True)
+    cor = serializers.CharField(source="variacao.cor", read_only=True)
+    preco_unitario = serializers.DecimalField(
+        source="variacao.produto.preco",
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    imagem = serializers.ImageField(source="variacao.produto.imagem", read_only=True)
+    imagem_url = serializers.URLField(
+        source="variacao.produto.imagem_url", read_only=True
+    )
+    estoque_disponivel = serializers.IntegerField(
+        source="variacao.estoque", read_only=True
+    )
+    subtotal = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        read_only=True,
+    )
+    disponivel = serializers.SerializerMethodField()
+    aviso = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ItemCarrinho
+        fields = (
+            "id",
+            "url",
+            "variacao_id",
+            "produto_id",
+            "produto_url",
+            "produto_nome",
+            "produto_is_active",
+            "tamanho",
+            "cor",
+            "preco_unitario",
+            "imagem",
+            "imagem_url",
+            "quantidade",
+            "estoque_disponivel",
+            "subtotal",
+            "disponivel",
+            "aviso",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = fields
+
+    def get_disponivel(self, obj):
+        return bool(
+            obj.variacao.produto.is_active and obj.quantidade <= obj.variacao.estoque
+        )
+
+    def get_aviso(self, obj):
+        if not obj.variacao.produto.is_active:
+            return "Produto inativo no momento."
+        if obj.variacao.estoque <= 0:
+            return "Variação sem estoque no momento."
+        if obj.quantidade > obj.variacao.estoque:
+            return (
+                f"Quantidade no carrinho ({obj.quantidade}) excede o estoque "
+                f"atual ({obj.variacao.estoque})."
+            )
+        return None
+
+
+class CarrinhoSerializer(serializers.ModelSerializer):
+    itens = ItemCarrinhoSerializer(many=True, read_only=True)
+    total_itens = serializers.SerializerMethodField()
+    total = serializers.SerializerMethodField()
+    possui_indisponiveis = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Carrinho
+        fields = (
+            "id",
+            "itens",
+            "total_itens",
+            "total",
+            "possui_indisponiveis",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = fields
+
+    def get_total_itens(self, obj):
+        return sum(item.quantidade for item in obj.itens.all())
+
+    def get_total(self, obj):
+        valor = sum(
+            (item.subtotal for item in obj.itens.all()),
+            Decimal("0.00"),
+        ).quantize(Decimal("0.01"))
+        return str(valor)
+
+    def get_possui_indisponiveis(self, obj):
+        return any(
+            not item.variacao.produto.is_active
+            or item.quantidade > item.variacao.estoque
+            for item in obj.itens.all()
+        )

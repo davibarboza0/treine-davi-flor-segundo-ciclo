@@ -1,3 +1,6 @@
+from decimal import Decimal
+
+from django.conf import settings
 from django.core.validators import MinValueValidator
 from django.db import models
 from django.db.models.functions import Lower
@@ -75,3 +78,56 @@ class VariacaoProduto(models.Model):
 
     def __str__(self):
         return f"{self.produto.nome} - {self.tamanho} / {self.cor} (estoque: {self.estoque})"
+
+
+class Carrinho(models.Model):
+    usuario = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="carrinho",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Carrinho"
+        verbose_name_plural = "Carrinhos"
+
+    def __str__(self):
+        return f"Carrinho de {self.usuario}"
+
+
+class ItemCarrinho(models.Model):
+    carrinho = models.ForeignKey(
+        Carrinho,
+        on_delete=models.CASCADE,
+        related_name="itens",
+    )
+    variacao = models.ForeignKey(
+        VariacaoProduto,
+        on_delete=models.PROTECT,
+        related_name="itens_carrinho",
+    )
+    quantidade = models.PositiveIntegerField(validators=[MinValueValidator(1)])
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        verbose_name = "Item do carrinho"
+        verbose_name_plural = "Itens do carrinho"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["carrinho", "variacao"],
+                name="unique_variacao_por_carrinho",
+            )
+        ]
+
+    @property
+    def subtotal(self):
+        return (self.variacao.produto.preco * self.quantidade).quantize(
+            Decimal("0.01")
+        )
+
+    def __str__(self):
+        return f"{self.quantidade}x {self.variacao}"

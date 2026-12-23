@@ -11,3 +11,17 @@ class IsLojista(BasePermission):
             or user.is_staff
             or user.is_superuser
         )
+
+
+class IsCliente(BasePermission):
+    message = "Apenas clientes autenticados podem acessar o carrinho."
+
+    def has_permission(self, request, view):
+        user = request.user
+        if not user or not user.is_authenticated:
+            return False
+        return (
+            getattr(user, "role", None) == "cliente"
+            and not user.is_staff
+            and not user.is_superuser
+        )

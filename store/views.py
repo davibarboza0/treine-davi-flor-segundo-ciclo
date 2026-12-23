@@ -1,12 +1,31 @@
+from decimal import Decimal, InvalidOperation
+
+from django.db import transaction
+from django.db.models import Prefetch
+from django.utils.html import format_html, format_html_join
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
+from rest_framework.filters import BaseFilterBackend
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
-from .models import Categoria, Produto, VariacaoProduto
-from .permissions import IsLojista
+from .models import (
+    Carrinho,
+    Categoria,
+    ItemCarrinho,
+    Produto,
+    VariacaoProduto,
+)
+from .permissions import IsCliente, IsLojista
 from .serializers import (
+    CarrinhoSerializer,
     CategoriaSerializer,
+    ItemCarrinhoCreateSerializer,
+    ItemCarrinhoSerializer,
+    ItemCarrinhoUpdateSerializer,
     ProdutoSerializer,
     VariacaoProdutoSerializer,
 )
@@ -24,6 +43,185 @@ def _is_lojista(user):
     )
 
 
+def _parse_decimal(raw_value, field_name):
+    if raw_value is None:
+        return None
+    cleaned = raw_value.strip().replace(",", ".")
+    if not cleaned:
+        return None
+    try:
+        value = Decimal(cleaned)
+    except InvalidOperation:
+        raise ValidationError({field_name: "Informe um valor numérico válido."})
+    if not value.is_finite():
+        raise ValidationError({field_name: "Informe um valor numérico válido."})
+    if value < 0:
+        raise ValidationError({field_name: "O valor não pode ser negativo."})
+    return value
+
+
+def _get_carrinho_com_itens(user):
+    carrinho, _ = Carrinho.objects.get_or_create(usuario=user)
+    return Carrinho.objects.prefetch_related(
+        Prefetch(
+            "itens",
+            queryset=ItemCarrinho.objects.select_related(
+                "variacao", "variacao__produto"
+            ).order_by("created_at", "id"),
+        )
+    ).get(pk=carrinho.pk)
+
+
+class ProdutoFilterBackend(BaseFilterBackend):
+    def filter_queryset(self, request, queryset, view):
+        if getattr(view, "action", None) != "list":
+            return queryset
+
+        params = request.query_params
+
+        if _is_lojista(request.user):
+            status_param = params.get("status", "").strip().lower()
+            if status_param == "active":
+                queryset = queryset.filter(is_active=True)
+            elif status_param == "inactive":
+                queryset = queryset.filter(is_active=False)
+            elif status_param:
+                raise ValidationError(
+                    {"status": "Valor inválido. Use 'active' ou 'inactive'."}
+                )
+
+        categoria = params.get("categoria", "").strip()
+        if categoria:
+            if categoria.isascii() and categoria.isdigit():
+                queryset = queryset.filter(categoria_id=int(categoria))
+            else:
+                queryset = queryset.filter(categoria__slug__iexact=categoria)
+
+        preco_min = _parse_decimal(params.get("preco_min"), "preco_min")
+        preco_max = _parse_decimal(params.get("preco_max"), "preco_max")
+
+        if preco_min is not None and preco_max is not None and preco_min > preco_max:
+            raise ValidationError(
+                {"preco_max": "O preço máximo deve ser maior ou igual ao preço mínimo."}
+            )
+
+        if preco_min is not None:
+            queryset = queryset.filter(preco__gte=preco_min)
+
+        if preco_max is not None:
+            queryset = queryset.filter(preco__lte=preco_max)
+
+        busca = params.get("busca", "").strip()
+        if busca:
+            queryset = queryset.filter(nome__icontains=busca)
+
+        return queryset
+
+    def to_html(self, request, queryset, view):
+        if getattr(view, "action", None) != "list":
+            return ""
+
+        params = request.query_params
+        is_lojista = _is_lojista(request.user)
+        busca = params.get("busca", "")
+        categoria_param = params.get("categoria", "").strip()
+        categoria_lower = categoria_param.lower()
+        categoria_id = (
+            int(categoria_param)
+            if categoria_param.isascii() and categoria_param.isdigit()
+            else None
+        )
+        preco_min = params.get("preco_min", "")
+        preco_max = params.get("preco_max", "")
+        status_param = params.get("status", "").strip().lower()
+
+        categorias_qs = Categoria.objects.order_by("nome")
+        if not is_lojista:
+            categorias_qs = categorias_qs.filter(is_active=True)
+
+        categoria_options = format_html_join(
+            "",
+            '<option value="{}"{}>{}</option>',
+            (
+                (
+                    cat.slug,
+                    " selected"
+                    if (
+                        categoria_lower == cat.slug.lower()
+                        or (categoria_id is not None and categoria_id == cat.id)
+                    )
+                    else "",
+                    f"{cat.nome} (inativa)"
+                    if (is_lojista and not cat.is_active)
+                    else cat.nome,
+                )
+                for cat in categorias_qs
+            ),
+        )
+
+        categoria_field = format_html(
+            '<div class="form-group">'
+            '<label for="filter-categoria">Categoria</label>'
+            '<select id="filter-categoria" name="categoria" class="form-control">'
+            '<option value=""{}>Todas</option>'
+            "{}"
+            "</select>"
+            "</div>",
+            " selected" if not categoria_param else "",
+            categoria_options,
+        )
+
+        status_field = ""
+        if is_lojista:
+            status_field = format_html(
+                '<div class="form-group">'
+                '<label for="filter-status">Status (lojista)</label>'
+                '<select id="filter-status" name="status" class="form-control">'
+                '<option value=""{}>Todos</option>'
+                '<option value="active"{}>Ativos</option>'
+                '<option value="inactive"{}>Inativos</option>'
+                "</select>"
+                "</div>",
+                " selected" if not status_param else "",
+                " selected" if status_param == "active" else "",
+                " selected" if status_param == "inactive" else "",
+            )
+
+        return format_html(
+            "<h2>Filtrar produtos</h2>"
+            '<form method="get">'
+            '<div class="form-group">'
+            '<label for="filter-busca">Busca por nome</label>'
+            '<input id="filter-busca" type="text" name="busca" value="{}" class="form-control" placeholder="Ex.: camisa">'
+            "</div>"
+            "{}"
+            '<div class="form-group">'
+            '<label for="filter-preco-min">Preço mínimo</label>'
+            '<input id="filter-preco-min" type="text" name="preco_min" value="{}" class="form-control" placeholder="Ex.: 50">'
+            "</div>"
+            '<div class="form-group">'
+            '<label for="filter-preco-max">Preço máximo</label>'
+            '<input id="filter-preco-max" type="text" name="preco_max" value="{}" class="form-control" placeholder="Ex.: 250">'
+            "</div>"
+            "{}"
+            '<button type="submit" class="btn btn-primary">Aplicar filtros</button> '
+            '<a href="{}" class="btn btn-default">Limpar</a>'
+            "</form>",
+            busca,
+            categoria_field,
+            preco_min,
+            preco_max,
+            status_field,
+            request.path,
+        )
+
+
+class ProdutoPagination(PageNumberPagination):
+    page_size = 10
+    page_size_query_param = "page_size"
+    max_page_size = 100
+
+
 class CategoriaViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = Categoria.objects.filter(is_active=True)
     serializer_class = CategoriaSerializer
@@ -32,13 +230,15 @@ class CategoriaViewSet(viewsets.ReadOnlyModelViewSet):
 
 class ProdutoViewSet(viewsets.ModelViewSet):
     serializer_class = ProdutoSerializer
+    pagination_class = ProdutoPagination
+    filter_backends = [ProdutoFilterBackend]
     http_method_names = ["get", "post", "put", "patch", "head", "options"]
 
     def get_queryset(self):
-        qs = Produto.objects.select_related("categoria")
-        if _is_lojista(self.request.user):
-            return qs
-        return qs.filter(is_active=True)
+        qs = Produto.objects.select_related("categoria").order_by("-created_at", "-id")
+        if not _is_lojista(self.request.user):
+            qs = qs.filter(is_active=True)
+        return qs
 
     def get_permissions(self):
         if self.action in ["list", "retrieve"]:
@@ -93,3 +293,174 @@ class VariacaoProdutoViewSet(viewsets.ModelViewSet):
             },
             status=status.HTTP_405_METHOD_NOT_ALLOWED,
         )
+
+
+class CarrinhoView(APIView):
+    permission_classes = [IsAuthenticated, IsCliente]
+
+    def get(self, request, *args, **kwargs):
+        carrinho = _get_carrinho_com_itens(request.user)
+        serializer = CarrinhoSerializer(carrinho, context={"request": request})
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    def delete(self, request, *args, **kwargs):
+        with transaction.atomic():
+            carrinho, _ = Carrinho.objects.get_or_create(usuario=request.user)
+            carrinho.itens.all().delete()
+            carrinho.save(update_fields=["updated_at"])
+        carrinho = _get_carrinho_com_itens(request.user)
+        serializer = CarrinhoSerializer(carrinho, context={"request": request})
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+class ItemCarrinhoViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsAuthenticated, IsCliente]
+    http_method_names = ["get", "post", "put", "patch", "delete", "head", "options"]
+
+    def get_queryset(self):
+        return (
+            ItemCarrinho.objects.filter(carrinho__usuario=self.request.user)
+            .select_related("carrinho", "variacao", "variacao__produto")
+            .order_by("created_at", "id")
+        )
+
+    def get_serializer_class(self):
+        if self.action == "create":
+            return ItemCarrinhoCreateSerializer
+        if self.action in ["update", "partial_update"]:
+            return ItemCarrinhoUpdateSerializer
+        return ItemCarrinhoSerializer
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        variacao_id = serializer.validated_data["variacao"].pk
+        quantidade = serializer.validated_data["quantidade"]
+
+        with transaction.atomic():
+            carrinho, _ = Carrinho.objects.get_or_create(usuario=request.user)
+            variacao = (
+                VariacaoProduto.objects.select_for_update()
+                .select_related("produto")
+                .get(pk=variacao_id)
+            )
+
+            if not variacao.produto.is_active:
+                raise ValidationError(
+                    {
+                        "variacao_id": (
+                            "Não é possível adicionar um produto inativo ao carrinho."
+                        )
+                    }
+                )
+
+            if variacao.estoque <= 0:
+                raise ValidationError(
+                    {"variacao_id": "Esta variação está sem estoque no momento."}
+                )
+
+            item = (
+                ItemCarrinho.objects.select_for_update()
+                .filter(carrinho=carrinho, variacao=variacao)
+                .first()
+            )
+
+            if item is not None:
+                nova_quantidade = item.quantidade + quantidade
+                if nova_quantidade > variacao.estoque:
+                    raise ValidationError(
+                        {
+                            "quantidade": (
+                                f"Estoque insuficiente. Você já tem {item.quantidade} "
+                                f"unidade(s) no carrinho e o estoque disponível é "
+                                f"{variacao.estoque}."
+                            )
+                        }
+                    )
+                item.quantidade = nova_quantidade
+                item.save(update_fields=["quantidade", "updated_at"])
+                carrinho.save(update_fields=["updated_at"])
+                http_status = status.HTTP_200_OK
+            else:
+                if quantidade > variacao.estoque:
+                    raise ValidationError(
+                        {
+                            "quantidade": (
+                                "Estoque insuficiente. O estoque disponível é "
+                                f"{variacao.estoque}."
+                            )
+                        }
+                    )
+                item = ItemCarrinho.objects.create(
+                    carrinho=carrinho,
+                    variacao=variacao,
+                    quantidade=quantidade,
+                )
+                carrinho.save(update_fields=["updated_at"])
+                http_status = status.HTTP_201_CREATED
+
+        item = self.get_queryset().get(pk=item.pk)
+        output = ItemCarrinhoSerializer(item, context={"request": request})
+        return Response(output.data, status=http_status)
+
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop("partial", False)
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+
+        if "quantidade" not in serializer.validated_data:
+            raise ValidationError({"quantidade": "Informe a nova quantidade."})
+
+        quantidade = serializer.validated_data["quantidade"]
+
+        with transaction.atomic():
+            item = (
+                ItemCarrinho.objects.select_for_update()
+                .select_related("carrinho", "variacao", "variacao__produto")
+                .get(pk=instance.pk, carrinho__usuario=request.user)
+            )
+            variacao = item.variacao
+
+            if not variacao.produto.is_active:
+                raise ValidationError(
+                    {
+                        "detail": (
+                            "Este produto está inativo e não pode ter a quantidade "
+                            "alterada. Remova o item do carrinho."
+                        )
+                    }
+                )
+
+            if variacao.estoque <= 0:
+                raise ValidationError(
+                    {
+                        "quantidade": (
+                            "Esta variação está sem estoque no momento. "
+                            "Remova o item do carrinho."
+                        )
+                    }
+                )
+
+            if quantidade > variacao.estoque:
+                raise ValidationError(
+                    {
+                        "quantidade": (
+                            "Estoque insuficiente. O estoque disponível é "
+                            f"{variacao.estoque}."
+                        )
+                    }
+                )
+
+            item.quantidade = quantidade
+            item.save(update_fields=["quantidade", "updated_at"])
+            item.carrinho.save(update_fields=["updated_at"])
+
+        item = self.get_queryset().get(pk=item.pk)
+        output = ItemCarrinhoSerializer(item, context={"request": request})
+        return Response(output.data, status=status.HTTP_200_OK)
+
+    def perform_destroy(self, instance):
+        carrinho = instance.carrinho
+        instance.delete()
+        carrinho.save(update_fields=["updated_at"])
