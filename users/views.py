@@ -21,6 +21,7 @@ from .serializers import (
     ResetPasswordSerializer,
     UsuarioMeSerializer,
 )
+from .validators import validar_idade_minima
 
 User = get_user_model()
 NEUTRAL_MESSAGE = "Se o e-mail estiver cadastrado, enviaremos instruções para redefinir a senha."
@@ -70,6 +71,25 @@ class LoginView(GenericAPIView):
         if user.role != User.Role.CLIENTE or user.is_staff or user.is_superuser:
             return Response(
                 {"detail": "Use o endpoint de login de funcionário."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if user.data_nascimento is None:
+            return Response(
+                {
+                    "detail": (
+                        "Data de nascimento não cadastrada. "
+                        "É necessário ter pelo menos 18 anos para acessar o site."
+                    )
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        try:
+            validar_idade_minima(user.data_nascimento)
+        except DjangoValidationError as exc:
+            return Response(
+                {"detail": exc.messages[0]},
                 status=status.HTTP_403_FORBIDDEN,
             )
 

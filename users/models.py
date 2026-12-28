@@ -1,10 +1,20 @@
 import hashlib
 import secrets
 from datetime import timedelta
+
 from django.conf import settings
 from django.contrib.auth.models import AbstractUser
+from django.core.exceptions import ValidationError
 from django.db import models
+from django.db.models import Q
 from django.utils import timezone
+
+from .validators import (
+    CPF_FORMAT_RE,
+    normalizar_cpf,
+    validar_cpf,
+    validar_idade_minima,
+)
 
 
 class Usuario(AbstractUser):
@@ -20,18 +30,72 @@ class Usuario(AbstractUser):
     )
 
     nome_completo = models.CharField(max_length=150, blank=True, default="")
-    data_nascimento = models.DateField(null=True, blank=True)
+    data_nascimento = models.DateField(
+        null=True,
+        blank=True,
+        validators=[validar_idade_minima],
+    )
     telefone = models.CharField(max_length=20, blank=True, default="")
-    cpf = models.CharField(max_length=14, blank=True, default="")
+    cpf = models.CharField(
+        max_length=14,
+        blank=True,
+        default="",
+        validators=[validar_cpf],
+    )
     cep = models.CharField(max_length=9, blank=True, default="")
     endereco = models.CharField(max_length=255, blank=True, default="")
 
     USERNAME_FIELD = "email"
     REQUIRED_FIELDS = ["username"]
 
+    class Meta:
+        verbose_name = "Usuário"
+        verbose_name_plural = "Usuários"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["cpf"],
+                condition=~Q(cpf=""),
+                name="unique_cpf_nao_vazio",
+                violation_error_message="Este CPF já está cadastrado.",
+            )
+        ]
+
+    def clean(self):
+        super().clean()
+
+        if self.cpf:
+            raw_cpf = self.cpf.strip()
+            if CPF_FORMAT_RE.fullmatch(raw_cpf):
+                self.cpf = normalizar_cpf(raw_cpf)
+
+        is_cliente_comum = (
+            self.role == self.Role.CLIENTE
+            and not self.is_staff
+            and not self.is_superuser
+        )
+        errors = {}
+        if is_cliente_comum:
+            if not (self.cpf or "").strip():
+                errors["cpf"] = "O CPF é obrigatório para clientes."
+            if self.data_nascimento is None:
+                errors["data_nascimento"] = (
+                    "A data de nascimento é obrigatória para clientes."
+                )
+        if errors:
+            raise ValidationError(errors)
+
     def save(self, *args, **kwargs):
         if self.email:
             self.email = self.email.strip().lower()
+        if self.cpf:
+            raw_cpf = self.cpf.strip()
+            self.cpf = (
+                normalizar_cpf(raw_cpf)
+                if CPF_FORMAT_RE.fullmatch(raw_cpf)
+                else raw_cpf
+            )
+        else:
+            self.cpf = ""
         super().save(*args, **kwargs)
 
     def __str__(self):
