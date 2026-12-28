@@ -1,7 +1,8 @@
 from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
-from django.db.models import Prefetch
+from django.db.models import F, Prefetch, Q
+from django.utils import timezone
 from django.utils.html import format_html, format_html_join
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -16,6 +17,9 @@ from .models import (
     Carrinho,
     Categoria,
     ItemCarrinho,
+    ItemPedido,
+    MetodoPagamento,
+    Pedido,
     Produto,
     VariacaoProduto,
 )
@@ -26,9 +30,20 @@ from .serializers import (
     ItemCarrinhoCreateSerializer,
     ItemCarrinhoSerializer,
     ItemCarrinhoUpdateSerializer,
+    MetodoPagamentoCreateSerializer,
+    MetodoPagamentoSerializer,
+    PedidoCreateSerializer,
+    PedidoSerializer,
     ProdutoSerializer,
     VariacaoProdutoSerializer,
 )
+
+
+class _CheckoutError(Exception):
+    def __init__(self, payload, http_status=status.HTTP_400_BAD_REQUEST):
+        self.payload = payload
+        self.http_status = http_status
+        super().__init__(str(payload))
 
 
 def _is_lojista(user):
@@ -60,8 +75,33 @@ def _parse_decimal(raw_value, field_name):
     return value
 
 
+def _limpar_itens_indisponiveis(carrinho=None):
+    with transaction.atomic():
+        qs = ItemCarrinho.objects.filter(
+            Q(variacao__produto__is_active=False)
+            | Q(variacao__estoque__lte=0)
+            | Q(quantidade__gt=F("variacao__estoque"))
+        )
+        if carrinho is not None:
+            qs = qs.filter(carrinho=carrinho)
+
+        linhas = list(qs.values_list("pk", "carrinho_id"))
+        if not linhas:
+            return 0
+
+        item_ids = [pk for pk, _ in linhas]
+        carrinhos_afetados_ids = list({carrinho_id for _, carrinho_id in linhas})
+
+        deleted_count, _ = ItemCarrinho.objects.filter(pk__in=item_ids).delete()
+        Carrinho.objects.filter(pk__in=carrinhos_afetados_ids).update(
+            updated_at=timezone.now()
+        )
+        return deleted_count
+
+
 def _get_carrinho_com_itens(user):
     carrinho, _ = Carrinho.objects.get_or_create(usuario=user)
+    _limpar_itens_indisponiveis(carrinho)
     return Carrinho.objects.prefetch_related(
         Prefetch(
             "itens",
@@ -245,6 +285,11 @@ class ProdutoViewSet(viewsets.ModelViewSet):
             return [AllowAny()]
         return [IsAuthenticated(), IsLojista()]
 
+    def perform_update(self, serializer):
+        produto = serializer.save()
+        if not produto.is_active:
+            _limpar_itens_indisponiveis()
+
     def destroy(self, request, *args, **kwargs):
         return Response(
             {"detail": "Exclusão física não permitida. Desative o produto."},
@@ -259,6 +304,8 @@ class ProdutoViewSet(viewsets.ModelViewSet):
         else:
             produto.is_active = not produto.is_active
         produto.save(update_fields=["is_active", "updated_at"])
+        if not produto.is_active:
+            _limpar_itens_indisponiveis()
         serializer = self.get_serializer(produto)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
@@ -285,6 +332,10 @@ class VariacaoProdutoViewSet(viewsets.ModelViewSet):
         if self.action in ["list", "retrieve"]:
             return [AllowAny()]
         return [IsAuthenticated(), IsLojista()]
+
+    def perform_update(self, serializer):
+        serializer.save()
+        _limpar_itens_indisponiveis()
 
     def destroy(self, request, *args, **kwargs):
         return Response(
@@ -330,6 +381,12 @@ class ItemCarrinhoViewSet(viewsets.ModelViewSet):
         if self.action in ["update", "partial_update"]:
             return ItemCarrinhoUpdateSerializer
         return ItemCarrinhoSerializer
+
+    def list(self, request, *args, **kwargs):
+        carrinho = Carrinho.objects.filter(usuario=request.user).first()
+        if carrinho is not None:
+            _limpar_itens_indisponiveis(carrinho)
+        return super().list(request, *args, **kwargs)
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
@@ -464,3 +521,237 @@ class ItemCarrinhoViewSet(viewsets.ModelViewSet):
         carrinho = instance.carrinho
         instance.delete()
         carrinho.save(update_fields=["updated_at"])
+
+
+class MetodoPagamentoViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsAuthenticated, IsCliente]
+    http_method_names = ["get", "post", "delete", "head", "options"]
+
+    def get_queryset(self):
+        return MetodoPagamento.objects.filter(
+            usuario=self.request.user,
+            is_active=True,
+        ).order_by("-created_at", "-id")
+
+    def get_serializer_class(self):
+        if self.action == "create":
+            return MetodoPagamentoCreateSerializer
+        return MetodoPagamentoSerializer
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        metodo = serializer.save(usuario=request.user)
+        output = MetodoPagamentoSerializer(metodo, context={"request": request})
+        return Response(output.data, status=status.HTTP_201_CREATED)
+
+    def perform_destroy(self, instance):
+        instance.is_active = False
+        instance.save(update_fields=["is_active", "updated_at"])
+
+
+class PedidoViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsAuthenticated, IsCliente]
+    http_method_names = ["get", "post", "head", "options"]
+
+    def get_queryset(self):
+        return (
+            Pedido.objects.filter(usuario=self.request.user)
+            .prefetch_related(
+                Prefetch(
+                    "itens",
+                    queryset=ItemPedido.objects.select_related("variacao").order_by("id"),
+                )
+            )
+            .order_by("-created_at", "-id")
+        )
+
+    def get_serializer_class(self):
+        if self.action == "create":
+            return PedidoCreateSerializer
+        return PedidoSerializer
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        endereco = serializer.validated_data["endereco"]
+        metodo_pagamento_id = serializer.validated_data["metodo_pagamento"].pk
+
+        try:
+            with transaction.atomic():
+                carrinho = Carrinho.objects.filter(usuario=request.user).first()
+                if carrinho is None:
+                    raise _CheckoutError({"detail": "O carrinho está vazio."})
+
+                itens_carrinho = list(
+                    ItemCarrinho.objects.select_related(
+                        "variacao", "variacao__produto"
+                    )
+                    .filter(carrinho=carrinho)
+                    .order_by("variacao_id", "id")
+                )
+                if not itens_carrinho:
+                    raise _CheckoutError({"detail": "O carrinho está vazio."})
+
+                metodo_pagamento = (
+                    MetodoPagamento.objects.select_for_update()
+                    .filter(
+                        pk=metodo_pagamento_id,
+                        usuario=request.user,
+                        is_active=True,
+                    )
+                    .first()
+                )
+                if metodo_pagamento is None:
+                    raise _CheckoutError(
+                        {
+                            "payment_method_id": [
+                                "Método de pagamento inválido ou não pertence ao usuário."
+                            ]
+                        }
+                    )
+
+                variacao_ids = sorted({item.variacao_id for item in itens_carrinho})
+                variacoes_locked = {
+                    v.pk: v
+                    for v in VariacaoProduto.objects.select_for_update()
+                    .select_related("produto")
+                    .filter(pk__in=variacao_ids)
+                    .order_by("pk")
+                }
+
+                erros_itens = []
+                itens_pedido_dados = []
+                total = Decimal("0.00")
+
+                for item in itens_carrinho:
+                    variacao = variacoes_locked.get(item.variacao_id)
+                    if variacao is None:
+                        erros_itens.append(
+                            {
+                                "item_carrinho_id": item.pk,
+                                "variacao_id": item.variacao_id,
+                                "motivo": "Variação não encontrada.",
+                            }
+                        )
+                        continue
+
+                    if not variacao.produto.is_active:
+                        erros_itens.append(
+                            {
+                                "item_carrinho_id": item.pk,
+                                "variacao_id": variacao.pk,
+                                "produto_nome": variacao.produto.nome,
+                                "tamanho": variacao.tamanho,
+                                "cor": variacao.cor,
+                                "quantidade_solicitada": item.quantidade,
+                                "estoque_disponivel": variacao.estoque,
+                                "motivo": "Produto inativo no momento.",
+                            }
+                        )
+                        continue
+
+                    updated = VariacaoProduto.objects.filter(
+                        pk=variacao.pk,
+                        estoque__gte=item.quantidade,
+                    ).update(estoque=F("estoque") - item.quantidade)
+
+                    if updated == 0:
+                        estoque_atual = (
+                            VariacaoProduto.objects.filter(pk=variacao.pk)
+                            .values_list("estoque", flat=True)
+                            .first()
+                            or 0
+                        )
+                        erros_itens.append(
+                            {
+                                "item_carrinho_id": item.pk,
+                                "variacao_id": variacao.pk,
+                                "produto_nome": variacao.produto.nome,
+                                "tamanho": variacao.tamanho,
+                                "cor": variacao.cor,
+                                "quantidade_solicitada": item.quantidade,
+                                "estoque_disponivel": estoque_atual,
+                                "motivo": (
+                                    "Variação sem estoque no momento."
+                                    if estoque_atual <= 0
+                                    else "Estoque insuficiente."
+                                ),
+                            }
+                        )
+                        continue
+
+                    preco_unitario = variacao.produto.preco
+                    subtotal = (preco_unitario * item.quantidade).quantize(
+                        Decimal("0.01")
+                    )
+                    total += subtotal
+                    itens_pedido_dados.append(
+                        {
+                            "variacao": variacao,
+                            "produto_nome": variacao.produto.nome,
+                            "tamanho": variacao.tamanho,
+                            "cor": variacao.cor,
+                            "preco_unitario": preco_unitario,
+                            "quantidade": item.quantidade,
+                        }
+                    )
+
+                if erros_itens:
+                    raise _CheckoutError(
+                        {
+                            "detail": (
+                                "Não foi possível finalizar o pedido porque há itens "
+                                "indisponíveis ou sem estoque."
+                            ),
+                            "itens": erros_itens,
+                        }
+                    )
+
+                item_ids = [item.pk for item in itens_carrinho]
+                deleted_count, _ = ItemCarrinho.objects.filter(
+                    carrinho=carrinho,
+                    pk__in=item_ids,
+                ).delete()
+                if deleted_count != len(item_ids):
+                    raise _CheckoutError(
+                        {
+                            "detail": (
+                                "O carrinho foi alterado durante o checkout. "
+                                "Revise os itens e tente novamente."
+                            )
+                        },
+                        http_status=status.HTTP_409_CONFLICT,
+                    )
+
+                carrinho.save(update_fields=["updated_at"])
+                _limpar_itens_indisponiveis()
+
+                pedido = Pedido.objects.create(
+                    usuario=request.user,
+                    status=Pedido.Status.PENDENTE,
+                    total=total.quantize(Decimal("0.01")),
+                    endereco_cep=endereco["cep"],
+                    endereco_rua=endereco["rua"],
+                    endereco_numero=endereco["numero"],
+                    endereco_bairro=endereco["bairro"],
+                    endereco_cidade=endereco["cidade"],
+                    endereco_uf=endereco["uf"],
+                    metodo_pagamento=metodo_pagamento,
+                    pagamento_tipo=metodo_pagamento.tipo,
+                    pagamento_ultimos_4_digitos=metodo_pagamento.ultimos_4_digitos,
+                )
+
+                ItemPedido.objects.bulk_create(
+                    [
+                        ItemPedido(pedido=pedido, **dados)
+                        for dados in itens_pedido_dados
+                    ]
+                )
+        except _CheckoutError as exc:
+            return Response(exc.payload, status=exc.http_status)
+
+        pedido = self.get_queryset().get(pk=pedido.pk)
+        output = PedidoSerializer(pedido, context={"request": request})
+        return Response(output.data, status=status.HTTP_201_CREATED)

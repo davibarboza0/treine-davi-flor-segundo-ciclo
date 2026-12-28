@@ -131,3 +131,122 @@ class ItemCarrinho(models.Model):
 
     def __str__(self):
         return f"{self.quantidade}x {self.variacao}"
+
+
+class MetodoPagamento(models.Model):
+    class Tipo(models.TextChoices):
+        CREDITO = "CREDITO", "Cartão de crédito"
+        DEBITO = "DEBITO", "Cartão de débito"
+        PIX = "PIX", "Pix"
+
+    usuario = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="metodos_pagamento",
+    )
+    tipo = models.CharField(max_length=20, choices=Tipo.choices)
+    apelido = models.CharField(max_length=60, blank=True, default="")
+    ultimos_4_digitos = models.CharField(max_length=4, blank=True, default="")
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        verbose_name = "Método de pagamento"
+        verbose_name_plural = "Métodos de pagamento"
+
+    def __str__(self):
+        if self.ultimos_4_digitos:
+            return f"{self.tipo} ****{self.ultimos_4_digitos} ({self.usuario})"
+        return f"{self.tipo} ({self.usuario})"
+
+
+class Pedido(models.Model):
+    class Status(models.TextChoices):
+        PENDENTE = "PENDENTE", "Pendente"
+
+    usuario = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="pedidos",
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.PENDENTE,
+    )
+    total = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.01"))],
+    )
+
+    endereco_cep = models.CharField(max_length=8)
+    endereco_rua = models.CharField(max_length=150)
+    endereco_numero = models.CharField(max_length=20)
+    endereco_bairro = models.CharField(max_length=100)
+    endereco_cidade = models.CharField(max_length=100)
+    endereco_uf = models.CharField(max_length=2)
+
+    metodo_pagamento = models.ForeignKey(
+        MetodoPagamento,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="pedidos",
+    )
+    pagamento_tipo = models.CharField(
+        max_length=20,
+        choices=MetodoPagamento.Tipo.choices,
+    )
+    pagamento_ultimos_4_digitos = models.CharField(
+        max_length=4,
+        blank=True,
+        default="",
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        verbose_name = "Pedido"
+        verbose_name_plural = "Pedidos"
+
+    def __str__(self):
+        return f"Pedido #{self.pk} - {self.usuario} ({self.status})"
+
+
+class ItemPedido(models.Model):
+    pedido = models.ForeignKey(
+        Pedido,
+        on_delete=models.CASCADE,
+        related_name="itens",
+    )
+    variacao = models.ForeignKey(
+        VariacaoProduto,
+        on_delete=models.PROTECT,
+        related_name="itens_pedido",
+    )
+    produto_nome = models.CharField(max_length=150)
+    tamanho = models.CharField(max_length=30)
+    cor = models.CharField(max_length=50)
+    preco_unitario = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.01"))],
+    )
+    quantidade = models.PositiveIntegerField(validators=[MinValueValidator(1)])
+
+    class Meta:
+        ordering = ["id"]
+        verbose_name = "Item do pedido"
+        verbose_name_plural = "Itens do pedido"
+
+    @property
+    def subtotal(self):
+        return (self.preco_unitario * self.quantidade).quantize(Decimal("0.01"))
+
+    def __str__(self):
+        return f"{self.quantidade}x {self.produto_nome} ({self.tamanho} / {self.cor})"

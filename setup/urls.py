@@ -18,6 +18,8 @@ def api_root(request, format=None):
             "variacoes": reverse("variacao-list", request=request, format=format),
             "carrinho": reverse("carrinho-detail", request=request, format=format),
             "carrinho_itens": reverse("carrinho-item-list", request=request, format=format),
+            "payment_methods": reverse("payment-method-list", request=request, format=format),
+            "orders": reverse("order-list", request=request, format=format),
             "cliente": reverse("cliente-api-root", request=request, format=format),
         }
     )

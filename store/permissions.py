@@ -14,7 +14,7 @@ class IsLojista(BasePermission):
 
 
 class IsCliente(BasePermission):
-    message = "Apenas clientes autenticados podem acessar o carrinho."
+    message = "Apenas clientes autenticados podem acessar este recurso."
 
     def has_permission(self, request, view):
         user = request.user

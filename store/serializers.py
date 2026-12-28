@@ -1,3 +1,4 @@
+import re
 from decimal import Decimal
 
 from rest_framework import serializers
@@ -6,9 +7,20 @@ from .models import (
     Carrinho,
     Categoria,
     ItemCarrinho,
+    ItemPedido,
+    MetodoPagamento,
+    Pedido,
     Produto,
     VariacaoProduto,
 )
+
+CEP_FORMAT_RE = re.compile(r"^(?:\d{8}|\d{5}-\d{3})$")
+ULTIMOS_4_RE = re.compile(r"^\d{4}$")
+UFS_BRASIL = {
+    "AC", "AL", "AP", "AM", "BA", "CE", "DF", "ES", "GO",
+    "MA", "MT", "MS", "MG", "PA", "PB", "PR", "PE", "PI",
+    "RJ", "RN", "RS", "RO", "RR", "SC", "SP", "SE", "TO",
+}
 
 
 class CategoriaSerializer(serializers.ModelSerializer):
@@ -307,3 +319,251 @@ class CarrinhoSerializer(serializers.ModelSerializer):
             or item.quantidade > item.variacao.estoque
             for item in obj.itens.all()
         )
+
+
+class MetodoPagamentoCreateSerializer(serializers.Serializer):
+    tipo = serializers.ChoiceField(
+        choices=MetodoPagamento.Tipo.choices,
+        error_messages={
+            "invalid_choice": "Tipo inválido. Use CREDITO, DEBITO ou PIX.",
+            "required": "O tipo de pagamento é obrigatório.",
+        },
+    )
+    apelido = serializers.CharField(
+        max_length=60,
+        required=False,
+        allow_blank=True,
+        default="",
+        trim_whitespace=True,
+    )
+    ultimos_4_digitos = serializers.CharField(
+        max_length=4,
+        required=False,
+        allow_blank=True,
+        default="",
+        trim_whitespace=True,
+        error_messages={
+            "max_length": "Informe exatamente os 4 últimos dígitos do cartão.",
+        },
+    )
+
+    def validate_ultimos_4_digitos(self, value):
+        value = (value or "").strip()
+        if value and not ULTIMOS_4_RE.fullmatch(value):
+            raise serializers.ValidationError(
+                "Informe exatamente 4 dígitos numéricos (ex.: 4242)."
+            )
+        return value
+
+    def validate(self, attrs):
+        tipo = attrs["tipo"]
+        ultimos_4 = attrs.get("ultimos_4_digitos", "")
+
+        if tipo in (MetodoPagamento.Tipo.CREDITO, MetodoPagamento.Tipo.DEBITO):
+            if not ultimos_4:
+                raise serializers.ValidationError(
+                    {
+                        "ultimos_4_digitos": (
+                            "Informe os 4 últimos dígitos para cartão de crédito ou débito."
+                        )
+                    }
+                )
+        return attrs
+
+    def create(self, validated_data):
+        return MetodoPagamento.objects.create(**validated_data)
+
+
+class MetodoPagamentoSerializer(serializers.ModelSerializer):
+    url = serializers.HyperlinkedIdentityField(view_name="payment-method-detail")
+
+    class Meta:
+        model = MetodoPagamento
+        fields = (
+            "id",
+            "url",
+            "tipo",
+            "apelido",
+            "ultimos_4_digitos",
+            "is_active",
+            "created_at",
+        )
+        read_only_fields = fields
+
+
+class OwnedMetodoPagamentoChoiceField(serializers.PrimaryKeyRelatedField):
+    def to_internal_value(self, data):
+        if isinstance(data, bool):
+            self.fail("incorrect_type", data_type=type(data).__name__)
+        return super().to_internal_value(data)
+
+
+class EnderecoPedidoSerializer(serializers.Serializer):
+    cep = serializers.CharField(
+        max_length=9,
+        required=True,
+        allow_blank=False,
+        trim_whitespace=True,
+        error_messages={
+            "required": "O CEP é obrigatório.",
+            "blank": "O CEP não pode ficar em branco.",
+        },
+    )
+    rua = serializers.CharField(
+        max_length=150,
+        required=True,
+        allow_blank=False,
+        trim_whitespace=True,
+        error_messages={
+            "required": "A rua é obrigatória.",
+            "blank": "A rua não pode ficar em branco.",
+        },
+    )
+    numero = serializers.CharField(
+        max_length=20,
+        required=True,
+        allow_blank=False,
+        trim_whitespace=True,
+        error_messages={
+            "required": "O número é obrigatório.",
+            "blank": "O número não pode ficar em branco.",
+        },
+    )
+    bairro = serializers.CharField(
+        max_length=100,
+        required=True,
+        allow_blank=False,
+        trim_whitespace=True,
+        error_messages={
+            "required": "O bairro é obrigatório.",
+            "blank": "O bairro não pode ficar em branco.",
+        },
+    )
+    cidade = serializers.CharField(
+        max_length=100,
+        required=True,
+        allow_blank=False,
+        trim_whitespace=True,
+        error_messages={
+            "required": "A cidade é obrigatória.",
+            "blank": "A cidade não pode ficar em branco.",
+        },
+    )
+    uf = serializers.CharField(
+        max_length=2,
+        required=True,
+        allow_blank=False,
+        trim_whitespace=True,
+        error_messages={
+            "required": "A UF é obrigatória.",
+            "blank": "A UF não pode ficar em branco.",
+            "max_length": "Informe uma UF válida com 2 letras.",
+        },
+    )
+
+    def validate_cep(self, value):
+        raw = value.strip()
+        if not CEP_FORMAT_RE.fullmatch(raw):
+            raise serializers.ValidationError(
+                "CEP inválido. Informe 8 dígitos (ex.: 59000000 ou 59000-000)."
+            )
+        return re.sub(r"\D", "", raw)
+
+    def validate_uf(self, value):
+        uf = value.strip().upper()
+        if uf not in UFS_BRASIL:
+            raise serializers.ValidationError("UF inválida. Use a sigla do estado (ex.: RN).")
+        return uf
+
+
+class PedidoCreateSerializer(serializers.Serializer):
+    endereco = EnderecoPedidoSerializer(required=True)
+    payment_method_id = OwnedMetodoPagamentoChoiceField(
+        source="metodo_pagamento",
+        queryset=MetodoPagamento.objects.none(),
+        error_messages={
+            "does_not_exist": "Método de pagamento inválido ou não pertence ao usuário.",
+            "incorrect_type": "Informe um ID de método de pagamento válido.",
+            "null": "O método de pagamento é obrigatório.",
+            "required": "O método de pagamento é obrigatório.",
+        },
+    )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        if user and user.is_authenticated:
+            self.fields["payment_method_id"].queryset = MetodoPagamento.objects.filter(
+                usuario=user,
+                is_active=True,
+            ).order_by("-created_at", "-id")
+
+
+class ItemPedidoSerializer(serializers.ModelSerializer):
+    variacao_id = serializers.IntegerField(source="variacao.id", read_only=True)
+    produto_id = serializers.IntegerField(source="variacao.produto_id", read_only=True)
+    subtotal = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        read_only=True,
+    )
+
+    class Meta:
+        model = ItemPedido
+        fields = (
+            "id",
+            "variacao_id",
+            "produto_id",
+            "produto_nome",
+            "tamanho",
+            "cor",
+            "preco_unitario",
+            "quantidade",
+            "subtotal",
+        )
+        read_only_fields = fields
+
+
+class PedidoSerializer(serializers.ModelSerializer):
+    url = serializers.HyperlinkedIdentityField(view_name="order-detail")
+    itens = ItemPedidoSerializer(many=True, read_only=True)
+    total_itens = serializers.SerializerMethodField()
+    endereco = serializers.SerializerMethodField()
+    pagamento = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Pedido
+        fields = (
+            "id",
+            "url",
+            "status",
+            "total",
+            "total_itens",
+            "endereco",
+            "pagamento",
+            "itens",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = fields
+
+    def get_total_itens(self, obj):
+        return sum(item.quantidade for item in obj.itens.all())
+
+    def get_endereco(self, obj):
+        return {
+            "cep": obj.endereco_cep,
+            "rua": obj.endereco_rua,
+            "numero": obj.endereco_numero,
+            "bairro": obj.endereco_bairro,
+            "cidade": obj.endereco_cidade,
+            "uf": obj.endereco_uf,
+        }
+
+    def get_pagamento(self, obj):
+        return {
+            "metodo_pagamento_id": obj.metodo_pagamento_id,
+            "tipo": obj.pagamento_tipo,
+            "ultimos_4_digitos": obj.pagamento_ultimos_4_digitos,
+        }
