@@ -165,6 +165,27 @@ class MetodoPagamento(models.Model):
 class Pedido(models.Model):
     class Status(models.TextChoices):
         PENDENTE = "PENDENTE", "Pendente"
+        CONFIRMADO = "CONFIRMADO", "Confirmado"
+        ENVIADO = "ENVIADO", "Enviado"
+        ENTREGUE = "ENTREGUE", "Entregue"
+        CANCELADO = "CANCELADO", "Cancelado"
+
+    STATUS_ATIVOS = (
+        Status.PENDENTE,
+        Status.CONFIRMADO,
+        Status.ENVIADO,
+    )
+    STATUS_FINALIZADOS = (
+        Status.ENTREGUE,
+        Status.CANCELADO,
+    )
+    TRANSICOES_VALIDAS = {
+        Status.PENDENTE: (Status.CONFIRMADO, Status.CANCELADO),
+        Status.CONFIRMADO: (Status.ENVIADO, Status.CANCELADO),
+        Status.ENVIADO: (Status.ENTREGUE,),
+        Status.ENTREGUE: (),
+        Status.CANCELADO: (),
+    }
 
     usuario = models.ForeignKey(
         settings.AUTH_USER_MODEL,
