@@ -1,4 +1,5 @@
 import re
+from collections.abc import Mapping
 from decimal import Decimal
 
 from rest_framework import serializers
@@ -16,11 +17,73 @@ from .models import (
 
 CEP_FORMAT_RE = re.compile(r"^(?:\d{8}|\d{5}-\d{3})$")
 ULTIMOS_4_RE = re.compile(r"^\d{4}$")
+CARTAO_COMPLETO_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,}\d(?!\d)")
 UFS_BRASIL = {
     "AC", "AL", "AP", "AM", "BA", "CE", "DF", "ES", "GO",
     "MA", "MT", "MS", "MG", "PA", "PB", "PR", "PE", "PI",
     "RJ", "RN", "RS", "RO", "RR", "SC", "SP", "SE", "TO",
 }
+
+CAMPOS_PAGAMENTO_PERMITIDOS = {"tipo", "apelido", "ultimos_4_digitos"}
+CAMPOS_FORM_IGNORADOS = {"csrfmiddlewaretoken"}
+CAMPOS_NUMERO_CARTAO = {
+    "numero_cartao",
+    "numero_do_cartao",
+    "numero_completo",
+    "numero_completo_cartao",
+    "num_cartao",
+    "n_cartao",
+    "cartao_numero",
+    "numero",
+    "card_number",
+    "cardnumber",
+    "full_card_number",
+    "full_number",
+    "card_num",
+    "card_no",
+    "cc_number",
+    "cc_num",
+    "pan",
+    "card_pan",
+    "primary_account_number",
+    "cartao",
+    "card",
+}
+CAMPOS_CVV = {
+    "cvv",
+    "cvc",
+    "cvv2",
+    "cvc2",
+    "ccv",
+    "cid",
+    "csc",
+    "security_code",
+    "card_security_code",
+    "verification_code",
+    "card_verification_code",
+    "cvv_code",
+    "cvc_code",
+    "codigo_seguranca",
+    "codigo_de_seguranca",
+    "cod_seguranca",
+    "codigo_verificacao",
+    "codigo_cvv",
+    "cod_cvv",
+}
+
+
+def _normalizar_chave(chave):
+    if not isinstance(chave, str):
+        return ""
+    return re.sub(r"[\s\-]+", "_", chave.strip().lower())
+
+
+def _valor_parece_cartao(valor):
+    if isinstance(valor, bool) or valor is None:
+        return False
+    if isinstance(valor, (str, int)):
+        return bool(CARTAO_COMPLETO_RE.search(str(valor)))
+    return False
 
 
 class CategoriaSerializer(serializers.ModelSerializer):
@@ -321,8 +384,15 @@ class CarrinhoSerializer(serializers.ModelSerializer):
         )
 
 
+class _TipoPagamentoChoiceField(serializers.ChoiceField):
+    def to_internal_value(self, data):
+        if isinstance(data, str):
+            data = data.strip().upper()
+        return super().to_internal_value(data)
+
+
 class MetodoPagamentoCreateSerializer(serializers.Serializer):
-    tipo = serializers.ChoiceField(
+    tipo = _TipoPagamentoChoiceField(
         choices=MetodoPagamento.Tipo.choices,
         error_messages={
             "invalid_choice": "Tipo inválido. Use CREDITO, DEBITO ou PIX.",
@@ -347,6 +417,80 @@ class MetodoPagamentoCreateSerializer(serializers.Serializer):
         },
     )
 
+    def to_internal_value(self, data):
+        if not isinstance(data, Mapping):
+            return super().to_internal_value(data)
+
+        erros_proibidos = {}
+        for chave in data.keys():
+            chave_norm = _normalizar_chave(chave)
+            if (
+                chave_norm in CAMPOS_PAGAMENTO_PERMITIDOS
+                or chave_norm in CAMPOS_FORM_IGNORADOS
+            ):
+                continue
+
+            if chave_norm in CAMPOS_NUMERO_CARTAO or any(
+                termo in chave_norm
+                for termo in (
+                    "card_number",
+                    "cardnumber",
+                    "numero_cartao",
+                    "numero_completo",
+                )
+            ):
+                erros_proibidos[str(chave)] = [
+                    "Número completo do cartão não é aceito nem armazenado. "
+                    "Informe apenas os 4 últimos dígitos em 'ultimos_4_digitos'."
+                ]
+            elif chave_norm in CAMPOS_CVV or any(
+                termo in chave_norm
+                for termo in ("cvv", "cvc", "ccv", "seguranca", "security_code")
+            ):
+                erros_proibidos[str(chave)] = [
+                    "CVV/código de segurança não é aceito nem armazenado."
+                ]
+            elif _valor_parece_cartao(data.get(chave)):
+                erros_proibidos[str(chave)] = [
+                    "Número completo do cartão não é aceito nem armazenado. "
+                    "Informe apenas os 4 últimos dígitos em 'ultimos_4_digitos'."
+                ]
+            else:
+                erros_proibidos[str(chave)] = [
+                    "Campo não permitido. Envie apenas 'tipo', 'apelido' e 'ultimos_4_digitos'."
+                ]
+
+        if "ultimos_4_digitos" in data:
+            raw_last4 = data.get("ultimos_4_digitos")
+            if isinstance(raw_last4, (bool, float, Decimal)):
+                erros_proibidos["ultimos_4_digitos"] = [
+                    "Informe exatamente 4 dígitos numéricos (ex.: 4242)."
+                ]
+            elif _valor_parece_cartao(raw_last4):
+                erros_proibidos["ultimos_4_digitos"] = [
+                    "Número completo do cartão não é aceito nem armazenado. "
+                    "Informe apenas os 4 últimos dígitos."
+                ]
+
+        try:
+            attrs = super().to_internal_value(data)
+        except serializers.ValidationError as exc:
+            if isinstance(exc.detail, dict):
+                raise serializers.ValidationError({**exc.detail, **erros_proibidos})
+            raise
+
+        if erros_proibidos:
+            raise serializers.ValidationError(erros_proibidos)
+        return attrs
+
+    def validate_apelido(self, value):
+        value = (value or "").strip()
+        if CARTAO_COMPLETO_RE.search(value):
+            raise serializers.ValidationError(
+                "Não informe o número completo do cartão no apelido."
+            )
+        return value
+
     def validate_ultimos_4_digitos(self, value):
         value = (value or "").strip()
         if value and not ULTIMOS_4_RE.fullmatch(value):
@@ -368,6 +512,14 @@ class MetodoPagamentoCreateSerializer(serializers.Serializer):
                         )
                     }
                 )
+        elif tipo == MetodoPagamento.Tipo.PIX and ultimos_4:
+            raise serializers.ValidationError(
+                {
+                    "ultimos_4_digitos": (
+                        "Método PIX não deve informar últimos 4 dígitos do cartão."
+                    )
+                }
+            )
         return attrs
 
     def create(self, validated_data):
@@ -500,6 +652,29 @@ class PedidoCreateSerializer(serializers.Serializer):
             ).order_by("-created_at", "-id")
 
 
+class _StatusChoiceField(serializers.ChoiceField):
+    def to_internal_value(self, data):
+        if isinstance(data, str):
+            data = data.strip().upper()
+        return super().to_internal_value(data)
+
+
+class PedidoStatusUpdateSerializer(serializers.Serializer):
+    status = _StatusChoiceField(
+        choices=Pedido.Status.choices,
+        required=True,
+        allow_null=False,
+        error_messages={
+            "invalid_choice": (
+                "Status inválido. Use PENDENTE, CONFIRMADO, ENVIADO, "
+                "ENTREGUE ou CANCELADO."
+            ),
+            "null": "O status é obrigatório.",
+            "required": "O status é obrigatório.",
+        },
+    )
+
+
 class ItemPedidoSerializer(serializers.ModelSerializer):
     variacao_id = serializers.IntegerField(source="variacao.id", read_only=True)
     produto_id = serializers.IntegerField(source="variacao.produto_id", read_only=True)
@@ -531,6 +706,8 @@ class PedidoSerializer(serializers.ModelSerializer):
     total_itens = serializers.SerializerMethodField()
     endereco = serializers.SerializerMethodField()
     pagamento = serializers.SerializerMethodField()
+    cliente = serializers.SerializerMethodField()
+    transicoes_permitidas = serializers.SerializerMethodField()
 
     class Meta:
         model = Pedido
@@ -538,6 +715,8 @@ class PedidoSerializer(serializers.ModelSerializer):
             "id",
             "url",
             "status",
+            "transicoes_permitidas",
+            "cliente",
             "total",
             "total_itens",
             "endereco",
@@ -567,3 +746,15 @@ class PedidoSerializer(serializers.ModelSerializer):
             "tipo": obj.pagamento_tipo,
             "ultimos_4_digitos": obj.pagamento_ultimos_4_digitos,
         }
+
+    def get_cliente(self, obj):
+        usuario = obj.usuario
+        return {
+            "id": usuario.pk,
+            "nome_completo": getattr(usuario, "nome_completo", ""),
+            "email": getattr(usuario, "email", ""),
+            "telefone": getattr(usuario, "telefone", ""),
+        }
+
+    def get_transicoes_permitidas(self, obj):
+        return list(Pedido.TRANSICOES_VALIDAS.get(obj.status, ()))
