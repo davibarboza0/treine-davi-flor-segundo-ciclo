@@ -34,6 +34,7 @@ from .serializers import (
     MetodoPagamentoSerializer,
     PedidoCreateSerializer,
     PedidoSerializer,
+    PedidoStatusUpdateSerializer,
     ProdutoSerializer,
     VariacaoProdutoSerializer,
 )
@@ -55,6 +56,16 @@ def _is_lojista(user):
             or user.is_staff
             or user.is_superuser
         )
+    )
+
+
+def _is_cliente(user):
+    return bool(
+        user
+        and user.is_authenticated
+        and getattr(user, "role", None) == "cliente"
+        and not user.is_staff
+        and not user.is_superuser
     )
 
 
@@ -252,6 +263,105 @@ class ProdutoFilterBackend(BaseFilterBackend):
             preco_min,
             preco_max,
             status_field,
+            request.path,
+        )
+
+
+class PedidoFilterBackend(BaseFilterBackend):
+    def filter_queryset(self, request, queryset, view):
+        if getattr(view, "action", None) != "list":
+            return queryset
+
+        status_param = request.query_params.get("status", "").strip().upper()
+        is_lojista = _is_lojista(request.user)
+
+        if not status_param:
+            if is_lojista:
+                return queryset.filter(status__in=Pedido.STATUS_ATIVOS).order_by(
+                    "created_at", "id"
+                )
+            return queryset.order_by("-created_at", "-id")
+
+        if status_param == "ATIVOS":
+            return queryset.filter(status__in=Pedido.STATUS_ATIVOS).order_by(
+                "created_at", "id"
+            )
+
+        if status_param == "FINALIZADOS":
+            return queryset.filter(status__in=Pedido.STATUS_FINALIZADOS).order_by(
+                "-created_at", "-id"
+            )
+
+        if status_param == "TODOS":
+            return queryset.order_by("-created_at", "-id")
+
+        if status_param in Pedido.Status.values:
+            qs = queryset.filter(status=status_param)
+            if status_param in Pedido.STATUS_ATIVOS:
+                return qs.order_by("created_at", "id")
+            return qs.order_by("-created_at", "-id")
+
+        raise ValidationError(
+            {
+                "status": (
+                    "Status inválido. Use PENDENTE, CONFIRMADO, ENVIADO, "
+                    "ENTREGUE, CANCELADO, ATIVOS, FINALIZADOS ou TODOS."
+                )
+            }
+        )
+
+    def to_html(self, request, queryset, view):
+        if getattr(view, "action", None) != "list":
+            return ""
+
+        status_param = request.query_params.get("status", "").strip().upper()
+        is_lojista = _is_lojista(request.user)
+
+        if is_lojista:
+            opcoes = [
+                ("", "Ativos (padrão: Pendente, Confirmado, Enviado)"),
+                ("PENDENTE", "PENDENTE"),
+                ("CONFIRMADO", "CONFIRMADO"),
+                ("ENVIADO", "ENVIADO"),
+                ("ENTREGUE", "ENTREGUE"),
+                ("CANCELADO", "CANCELADO"),
+                ("FINALIZADOS", "Finalizados (Entregue, Cancelado)"),
+                ("TODOS", "Todos"),
+            ]
+        else:
+            opcoes = [
+                ("", "Todos (padrão)"),
+                ("ATIVOS", "Ativos (Pendente, Confirmado, Enviado)"),
+                ("PENDENTE", "PENDENTE"),
+                ("CONFIRMADO", "CONFIRMADO"),
+                ("ENVIADO", "ENVIADO"),
+                ("ENTREGUE", "ENTREGUE"),
+                ("CANCELADO", "CANCELADO"),
+                ("FINALIZADOS", "Finalizados (Entregue, Cancelado)"),
+            ]
+
+        options_html = format_html_join(
+            "",
+            '<option value="{}"{}>{}</option>',
+            (
+                (valor, " selected" if status_param == valor else "", rotulo)
+                for valor, rotulo in opcoes
+            ),
+        )
+
+        return format_html(
+            "<h2>Filtrar pedidos</h2>"
+            '<form method="get">'
+            '<div class="form-group">'
+            '<label for="filter-pedido-status">Status</label>'
+            '<select id="filter-pedido-status" name="status" class="form-control">'
+            "{}"
+            "</select>"
+            "</div>"
+            '<button type="submit" class="btn btn-primary">Aplicar filtro</button> '
+            '<a href="{}" class="btn btn-default">Limpar</a>'
+            "</form>",
+            options_html,
             request.path,
         )
 
@@ -551,12 +661,19 @@ class MetodoPagamentoViewSet(viewsets.ModelViewSet):
 
 
 class PedidoViewSet(viewsets.ModelViewSet):
-    permission_classes = [IsAuthenticated, IsCliente]
-    http_method_names = ["get", "post", "head", "options"]
+    filter_backends = [PedidoFilterBackend]
+    http_method_names = ["get", "post", "patch", "head", "options"]
+
+    def get_permissions(self):
+        if self.action == "create":
+            return [IsAuthenticated(), IsCliente()]
+        if self.action == "partial_update":
+            return [IsAuthenticated(), IsLojista()]
+        return [IsAuthenticated()]
 
     def get_queryset(self):
-        return (
-            Pedido.objects.filter(usuario=self.request.user)
+        base_qs = (
+            Pedido.objects.select_related("usuario")
             .prefetch_related(
                 Prefetch(
                     "itens",
@@ -565,10 +682,20 @@ class PedidoViewSet(viewsets.ModelViewSet):
             )
             .order_by("-created_at", "-id")
         )
+        user = self.request.user
+        if not user or not user.is_authenticated:
+            return base_qs.none()
+        if _is_lojista(user):
+            return base_qs
+        if _is_cliente(user):
+            return base_qs.filter(usuario=user)
+        return base_qs.none()
 
     def get_serializer_class(self):
         if self.action == "create":
             return PedidoCreateSerializer
+        if self.action == "partial_update":
+            return PedidoStatusUpdateSerializer
         return PedidoSerializer
 
     def create(self, request, *args, **kwargs):
@@ -755,3 +882,86 @@ class PedidoViewSet(viewsets.ModelViewSet):
         pedido = self.get_queryset().get(pk=pedido.pk)
         output = PedidoSerializer(pedido, context={"request": request})
         return Response(output.data, status=status.HTTP_201_CREATED)
+
+    def partial_update(self, request, *args, **kwargs):
+        instance = self.get_object()
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        novo_status = serializer.validated_data["status"]
+
+        try:
+            with transaction.atomic():
+                pedido = Pedido.objects.select_for_update().get(pk=instance.pk)
+                status_atual = pedido.status
+                permitidos = Pedido.TRANSICOES_VALIDAS.get(status_atual, ())
+
+                if novo_status not in permitidos:
+                    permitidos_texto = (
+                        ", ".join(permitidos)
+                        if permitidos
+                        else "nenhuma (status final)"
+                    )
+                    raise _CheckoutError(
+                        {
+                            "status": [
+                                f"Transição inválida: não é possível alterar o pedido "
+                                f"de '{status_atual}' para '{novo_status}'. "
+                                f"Transições permitidas a partir de '{status_atual}': "
+                                f"{permitidos_texto}."
+                            ]
+                        },
+                        http_status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                updated = Pedido.objects.filter(
+                    pk=pedido.pk,
+                    status=status_atual,
+                ).update(
+                    status=novo_status,
+                    updated_at=timezone.now(),
+                )
+
+                if updated == 0:
+                    raise _CheckoutError(
+                        {
+                            "detail": (
+                                "O status deste pedido foi alterado por outra "
+                                "requisição. Recarregue o pedido e tente novamente."
+                            )
+                        },
+                        http_status=status.HTTP_409_CONFLICT,
+                    )
+
+                if novo_status == Pedido.Status.CANCELADO:
+                    itens = list(
+                        ItemPedido.objects.filter(pedido_id=pedido.pk).values(
+                            "variacao_id", "quantidade"
+                        )
+                    )
+                    qtd_por_variacao = {}
+                    for item in itens:
+                        vid = item["variacao_id"]
+                        qtd_por_variacao[vid] = (
+                            qtd_por_variacao.get(vid, 0) + item["quantidade"]
+                        )
+
+                    variacao_ids = sorted(qtd_por_variacao.keys())
+                    if variacao_ids:
+                        list(
+                            VariacaoProduto.objects.select_for_update()
+                            .filter(pk__in=variacao_ids)
+                            .order_by("pk")
+                            .values_list("pk", flat=True)
+                        )
+                        agora = timezone.now()
+                        for vid in variacao_ids:
+                            VariacaoProduto.objects.filter(pk=vid).update(
+                                estoque=F("estoque") + qtd_por_variacao[vid],
+                                updated_at=agora,
+                            )
+        except _CheckoutError as exc:
+            return Response(exc.payload, status=exc.http_status)
+
+        pedido = self.get_queryset().get(pk=instance.pk)
+        output = PedidoSerializer(pedido, context={"request": request})
+        return Response(output.data, status=status.HTTP_200_OK)
